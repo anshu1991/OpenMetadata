@@ -31,6 +31,7 @@ from metadata.ingestion.connections.source_api_client import TrackedREST
 from metadata.ingestion.ometa.client import ClientConfig
 from metadata.ingestion.source.dashboard.powerbi.file_client import PowerBiFileClient
 from metadata.ingestion.source.dashboard.powerbi.models import (
+    ActivityEventsResponse,
     DashboardsResponse,
     DataflowExportResponse,
     Dataset,
@@ -39,6 +40,7 @@ from metadata.ingestion.source.dashboard.powerbi.models import (
     DatasourcesResponse,
     Group,
     GroupsResponse,
+    PowerBIActivityEvent,
     PowerBIDashboard,
     PowerBIReport,
     PowerBiTable,
@@ -156,6 +158,48 @@ class PowerBiApiClient:
                         "Could not get token from cache after maximum retries, Please check provided configs"
                     )
         return None
+
+    def get_activity_events(
+        self, start_date_time: str, end_date_time: str
+    ) -> List[PowerBIActivityEvent]:
+        """Fetch PowerBI admin activity events for a single UTC day.
+
+        The activity events admin API only accepts a start/end within the same
+        UTC day and paginates through a continuation token. This requires the
+        `useAdminApis` capability (service principal with read-only admin APIs).
+        Definition: https://learn.microsoft.com/en-us/rest/api/power-bi/admin/get-activity-events
+        """
+        events: List[PowerBIActivityEvent] = []
+        try:
+            params = {
+                "startDateTime": f"'{start_date_time}'",
+                "endDateTime": f"'{end_date_time}'",
+            }
+            logger.debug(
+                f"Calling the API({str(self.client._base_url)}/myorg/admin/activityevents)"  # pylint: disable=protected-access  # noqa: RUF010
+                f" to get activity events between {start_date_time} and {end_date_time}"
+            )
+            response = ActivityEventsResponse(
+                **self.client.get("/myorg/admin/activityevents", data=params)
+            )
+            events.extend(response.activityEventEntities or [])
+            continuation_token = response.continuationToken
+            while continuation_token:
+                response = ActivityEventsResponse(
+                    **self.client.get(
+                        "/myorg/admin/activityevents",
+                        data={"continuationToken": f"'{continuation_token}'"},
+                    )
+                )
+                events.extend(response.activityEventEntities or [])
+                continuation_token = response.continuationToken
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.debug(traceback.format_exc())
+            logger.warning(
+                f"Error fetching activity events between {start_date_time}"
+                f" and {end_date_time}: {exc}"
+            )
+        return events
 
     def fetch_dashboards(self) -> Optional[List[PowerBIDashboard]]:  # noqa: UP006, UP045
         """Get dashboards method
