@@ -15,6 +15,7 @@ import traceback
 from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, List, Optional, Union  # noqa: UP035
 
 from pydantic import EmailStr
@@ -57,6 +58,7 @@ from metadata.generated.schema.type.basic import (
 from metadata.generated.schema.type.entityLineage import ColumnLineage
 from metadata.generated.schema.type.entityReferenceList import EntityReferenceList
 from metadata.generated.schema.type.filterPattern import FilterPattern
+from metadata.generated.schema.type.usageRequest import UsageRequest
 from metadata.ingestion.api.models import Either
 from metadata.ingestion.api.steps import InvalidSourceException
 from metadata.ingestion.lineage.models import Dialect
@@ -65,7 +67,10 @@ from metadata.ingestion.lineage.sql_lineage import get_column_fqn
 from metadata.ingestion.models.barrier import Barrier
 from metadata.ingestion.ometa.ometa_api import OpenMetadata
 from metadata.ingestion.ometa.utils import model_str
-from metadata.ingestion.source.dashboard.dashboard_service import DashboardServiceSource
+from metadata.ingestion.source.dashboard.dashboard_service import (
+    DashboardServiceSource,
+    DashboardUsage,
+)
 from metadata.ingestion.source.dashboard.powerbi.constants import (
     BIGQUERY_QUERY_EXPRESSION_KW,
     DATABRICKS_QUERY_EXPRESSION_KW,
@@ -108,6 +113,15 @@ from metadata.utils.logger import ingestion_logger
 
 logger = ingestion_logger()
 
+# Number of full UTC days of activity events to aggregate for usage per run.
+# The activity events API only serves one UTC day per call and retains ~30 days.
+# Keep at 1 to mirror the once-per-day usage semantics of the Looker/Tableau
+# connectors and to stay well within admin API rate limits.
+ACTIVITY_EVENTS_LOOKBACK_DAYS = 1
+
+# PowerBI activity names that represent a dashboard/report view (lower-cased).
+POWERBI_VIEW_ACTIVITIES = {"viewreport", "viewdashboard", "viewtile"}
+
 
 @dataclass(frozen=True)
 class LineageTargetSpec:
@@ -145,6 +159,8 @@ class PowerbiSource(DashboardServiceSource):
         self.pagination_entity_per_page = min(100, self.service_connection.pagination_entity_per_page)
         self.datamodel_file_mappings = []
         self.state = WorkspaceState()
+        self.today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        self._activity_usage: Optional[dict] = None
 
     def close(self):
         self.metadata.close()
@@ -419,6 +435,108 @@ class PowerbiSource(DashboardServiceSource):
         Get Dashboard Details
         """
         return dashboard
+
+    def _compute_activity_usage(self) -> dict:
+        """Aggregate PowerBI activity events into per-artifact daily view counts.
+
+        Returns a mapping of ``artifact_id -> {date_str: view_count}`` built once
+        per run from the admin activity events API. The result is bounded by the
+        fixed ``ACTIVITY_EVENTS_LOOKBACK_DAYS`` window, so it does not grow with
+        the size of the tenant over time.
+        """
+        usage_by_artifact: dict = {}
+        now = datetime.now(timezone.utc)
+        for day_offset in range(ACTIVITY_EVENTS_LOOKBACK_DAYS):
+            day = (now - timedelta(days=day_offset)).date()
+            start = f"{day.isoformat()}T00:00:00.000Z"
+            end = f"{day.isoformat()}T23:59:59.999Z"
+            for event in self.client.api_client.get_activity_events(start, end):
+                if (event.Activity or "").lower() not in POWERBI_VIEW_ACTIVITIES:
+                    continue
+                artifact_id = event.ReportId or event.DashboardId
+                if not artifact_id:
+                    continue
+                event_day = (
+                    event.CreationTime.strftime("%Y-%m-%d")
+                    if event.CreationTime
+                    else day.isoformat()
+                )
+                daily = usage_by_artifact.setdefault(artifact_id, {})
+                daily[event_day] = daily.get(event_day, 0) + 1
+        return usage_by_artifact
+
+    def yield_dashboard_usage(  # pylint: disable=W0221
+        self, dashboard_details: Union[PowerBIDashboard, PowerBIReport]  # noqa: UP007
+    ) -> Iterable[Either[DashboardUsage]]:
+        """Yield dashboard usage derived from PowerBI admin activity events.
+
+        PowerBI does not expose a per-dashboard view count (unlike Looker), so
+        usage is reconstructed from the admin ``activityevents`` API, which
+        requires ``useAdminApis``. Events are aggregated once per run into
+        per-day view counts and matched to each dashboard/report by artifact id.
+        """
+        if not self.source_config.includeUsage:
+            return
+
+        if not self.service_connection.useAdminApis:
+            logger.warning(
+                "PowerBI usage ingestion requires `useAdminApis` to be enabled to "
+                "access the activity events API. Skipping usage."
+            )
+            return
+
+        dashboard_name = self.context.get().dashboard
+        try:
+            if self._activity_usage is None:
+                self._activity_usage = self._compute_activity_usage()
+
+            daily_counts = self._activity_usage.get(dashboard_details.id, {})
+            if not daily_counts:
+                logger.debug(f"No usage to report for {dashboard_name}")
+                return
+
+            dashboard_fqn = fqn.build(
+                metadata=self.metadata,
+                entity_type=Dashboard,
+                service_name=self.context.get().dashboard_service,
+                dashboard_name=dashboard_name,
+            )
+            dashboard: Dashboard = self.metadata.get_by_name(
+                entity=Dashboard,
+                fqn=dashboard_fqn,
+                fields=["usageSummary"],
+            )
+            if not dashboard:
+                return
+
+            already_reported = (
+                str(dashboard.usageSummary.date.root)
+                if dashboard.usageSummary and dashboard.usageSummary.date
+                else None
+            )
+            for usage_date, count in sorted(daily_counts.items()):
+                if usage_date == already_reported:
+                    logger.debug(
+                        f"Usage for {dashboard_name} on {usage_date} already reported"
+                    )
+                    continue
+                logger.info(
+                    f"Yielding usage for {dashboard_name} on {usage_date}: {count}"
+                )
+                yield Either(
+                    right=DashboardUsage(
+                        dashboard=dashboard,
+                        usage=UsageRequest(date=usage_date, count=count),
+                    )
+                )
+        except Exception as exc:  # pylint: disable=broad-except
+            yield Either(
+                left=StackTraceError(
+                    name=f"{dashboard_name} Usage",
+                    error=f"Error computing dashboard usage for {dashboard_name}: {exc}",
+                    stackTrace=traceback.format_exc(),
+                )
+            )
 
     def _get_dashboard_url(self, workspace_id: str, dashboard_id: str) -> str:
         """

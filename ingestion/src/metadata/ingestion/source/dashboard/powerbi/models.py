@@ -479,3 +479,27 @@ class DataflowExportResponse(BaseModel):
     version: Optional[str] = None  # noqa: UP045
     entities: Optional[List[DataflowEntity]] = []  # noqa: UP006, UP045
     mashup: Optional[DataflowMashup] = Field(None, alias="pbi:mashup")  # noqa: UP045
+
+
+class PowerBIActivityEvent(BaseModel):
+    """
+    PowerBI Activity Event Model
+    Definition: https://learn.microsoft.com/en-us/rest/api/power-bi/admin/get-activity-events
+    """
+
+    Activity: Optional[str] = None  # noqa: UP045
+    CreationTime: Optional[datetime] = None  # noqa: UP045
+    ReportId: Optional[str] = None  # noqa: UP045
+    DashboardId: Optional[str] = None  # noqa: UP045
+    WorkspaceId: Optional[str] = None  # noqa: UP045
+
+
+class ActivityEventsResponse(BaseModel):
+    """
+    PowerBI ActivityEventsResponse Model
+    Definition: https://learn.microsoft.com/en-us/rest/api/power-bi/admin/get-activity-events
+    """
+
+    activityEventEntities: Optional[List[PowerBIActivityEvent]] = []  # noqa: N815, UP006, UP045
+    continuationToken: Optional[str] = None  # noqa: N815, UP045
+    continuationUri: Optional[str] = None  # noqa: N815, UP045
